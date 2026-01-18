@@ -1,0 +1,106 @@
+#!/bin/bash
+# setup_xubuntu_burnin.sh
+# Installs deps (including tmux), enables SSH on port 1492 (keeps 22 by default), enables UFW.
+
+set -euo pipefail
+
+SSH_PORT_NEW="${SSH_PORT_NEW:-1492}"
+KEEP_SSH_22="${KEEP_SSH_22:-true}"     # keep 22 open until you confirm 1492 works, then set false and re-run
+SSH_ALLOW_CIDR="${SSH_ALLOW_CIDR:-}"   # optional: "192.168.1.0/24" to restrict SSH; empty = any source
+INSTALL_XFCE="${INSTALL_XFCE:-false}"  # set true only if starting from minimal Ubuntu and you want XFCE installed
+
+TMUX_MOUSE="${TMUX_MOUSE:-true}"       # enable tmux mouse + easier scrolling
+TMUX_CONF_SYS="/etc/tmux.conf"
+
+if [[ $EUID -ne 0 ]]; then echo "Run as root (sudo)."; exit 1; fi
+
+echo "[1/6] Installing packages..."
+apt-get update
+apt-get install -y \
+  smartmontools \
+  e2fsprogs \
+  util-linux \
+  openssh-server \
+  ufw \
+  udev \
+  tmux
+
+if [[ "$INSTALL_XFCE" == "true" ]]; then
+  echo "[2/6] Installing XFCE desktop..."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies lightdm
+else
+  echo "[2/6] XFCE install skipped (INSTALL_XFCE=false)."
+fi
+
+echo "[3/6] Setting up tmux defaults..."
+# Minimal, safe defaults (doesn't override user dotfiles, just provides sane system defaults)
+cat > "$TMUX_CONF_SYS" <<EOF
+# /etc/tmux.conf - managed by setup script on $(date)
+set -g history-limit 200000
+set -g default-terminal "screen-256color"
+set -ga terminal-overrides ",xterm-256color:Tc"
+$( [[ "$TMUX_MOUSE" == "true" ]] && echo "set -g mouse on" )
+EOF
+
+echo "[4/6] Enabling SSH..."
+systemctl enable ssh
+systemctl start ssh
+
+echo "[5/6] Configuring SSH ports (new=${SSH_PORT_NEW}, keep22=${KEEP_SSH_22})..."
+SSHD_CONFIG="/etc/ssh/sshd_config"
+SSHD_D_DIR="/etc/ssh/sshd_config.d"
+DROPIN="${SSHD_D_DIR}/99-custom-ports.conf"
+
+mkdir -p "$SSHD_D_DIR"
+
+# Ensure Include exists for drop-ins
+if ! grep -qE '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf\s*$' "$SSHD_CONFIG"; then
+  echo "Include /etc/ssh/sshd_config.d/*.conf" >> "$SSHD_CONFIG"
+fi
+
+# Write drop-in ports config
+{
+  echo "# Managed by setup_xubuntu_burnin.sh on $(date)"
+  if [[ "$KEEP_SSH_22" == "true" ]]; then
+    echo "Port 22"
+  fi
+  echo "Port ${SSH_PORT_NEW}"
+} > "$DROPIN"
+
+# Validate before restarting
+if ! sshd -t; then
+  echo "[ERROR] sshd config test failed; not restarting SSH."
+  exit 1
+fi
+
+systemctl restart ssh
+
+echo "[6/6] Configuring UFW firewall..."
+ufw default deny incoming
+ufw default allow outgoing
+
+allow_rule() {
+  local port="$1"
+  if [[ -n "$SSH_ALLOW_CIDR" ]]; then
+    ufw allow from "$SSH_ALLOW_CIDR" to any port "$port" proto tcp
+  else
+    ufw allow "${port}/tcp"
+  fi
+}
+
+allow_rule "$SSH_PORT_NEW"
+if [[ "$KEEP_SSH_22" == "true" ]]; then
+  allow_rule 22
+fi
+
+ufw --force enable
+
+echo
+echo "Done."
+echo "SSH should be listening on: ${SSH_PORT_NEW} (and 22=${KEEP_SSH_22})"
+echo "tmux installed. Test with: tmux new -s burnin"
+echo "Firewall status:"
+ufw status verbose
+echo
+echo "Listening ports (SSH):"
+ss -lntp | grep -E ":(22|${SSH_PORT_NEW})\b" || true
